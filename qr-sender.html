@@ -47,6 +47,7 @@
     <label class="chk"><input type="checkbox" id="encOn"> Шифровать (AES-256)</label>
     <label>Пароль <input type="password" id="pw" autocomplete="new-password" spellcheck="false" disabled></label>
     <label class="chk"><input type="checkbox" id="pwShow" disabled> показать</label>
+    <label title="Сохраните код для возобновления после перезагрузки. Пустое поле начинает новую зашифрованную передачу.">Код возобновления <input id="sessionCode" type="text" size="32" maxlength="32" autocomplete="off" spellcheck="false" disabled></label>
     <span id="encInfo" class="hint">Без шифрования файл может прочитать любой, кто видит экран.</span>
   </div>
   <div class="row">
@@ -56,6 +57,7 @@
     <label>Пикс. на модуль <input type="number" id="px" value="3" min="1" max="40"></label>
     <label>Кодов в кадре (0 — макс.) <input type="number" id="maxCodes" value="0" min="0" max="256"></label>
     <label>Интервал, мс <input type="number" id="interval" value="250" min="1" step="1"></label>
+    <label class="chk" title="Обновляет до трёх групп QR по очереди. Интервал каждого QR сохраняется."><input type="checkbox" id="stagger"> Обновлять QR группами</label>
     <label>Калибровочных кадров <input type="number" id="calFrames" value="40" min="1"></label>
     <label title="Сколько секунд в начале показа повторять первые кадры, пока видеокодек демонстрации разгоняется. 0 — без разгона.">Разгон, с <input type="number" id="warm" value="3" min="0" max="60" step="any"></label>
     <label title="Сколько секунд подождать после нажатия (и после разворачивания на весь экран), прежде чем показать первый кадр. Экран в это время белый, идёт обратный отсчёт.">Пауза перед показом, с <input type="number" id="delay" value="3" min="0" max="60" step="any"></label>
@@ -525,21 +527,25 @@ var QRCore = (function () {
     return out;
   }
   // ---------- Зашифрованная передача (AES-256-GCM, ключ из пароля через PBKDF2-HMAC-SHA256)
-  //  EDATA 0xA5 | как DATA, но payload = AES-GCM(часть) || тег 16; chunk — размер открытой части;
+  //  EDATA v2 0xA7 | как DATA, но payload = AES-GCM(часть) || тег 16; chunk — размер открытой части;
   //               nonce = 8 нулей || idx u32; AAD = первые 15 байт кадра (тип, fid, idx, total, chunk)
-  //  EMETA 0xA4 | fid u32 | total u32 | chunk u16 | size u64 | salt[16] | iter u32 | encLen u16 |
+  //  EMETA v2 0xA6 | fid u32 | total u32 | chunk u16 | size u64 | salt[16] | iter u32 | encLen u16 |
   //               AES-GCM(sha256[32] | nameLen u16 | name) || тег | crc32(всё выше) u32;
   //               nonce = 12 байт 0xFF; AAD = байты до encLen (39 байт)
-  //  salt = SHA-256("qr-transfer salt v1" | sha256 файла | пароль)[0..16] — тот же файл и пароль дают тот же ключ,
-  //  поэтому передачу можно продолжить и после перезагрузки страницы; fid = SHA-256("qr-transfer fid v1" | ключ)[0..4]
-  var T_EMETA = 0xA4, T_EDATA = 0xA5, TAG = 16, EMETA_MIN = 41 + 32 + 2 + TAG + 4, KDF_ITER = 600000;
+  // Случайный код сессии и неизменяемые данные передачи определяют соль. Повтор сессии
+  // восстанавливает тот же ключ только для того же содержимого, имени и разбиения.
+  var T_EMETA = 0xA6, T_EDATA = 0xA7, T_CALIB_END = 0xA8;
+  var TAG = 16, EMETA_MIN = 41 + 32 + 2 + TAG + 4, KDF_ITER = 600000;
   var META_NONCE = new Uint8Array(12).fill(0xFF);
-  function makeKey(password, fileSha, iter) {
+  function makeKey(password, fileSha, name, chunk, code) {
     var te = new TextEncoder(), pw = te.encode(password);
-    var salt = sha256(concat(te.encode('qr-transfer salt v1'), fileSha, pw)).subarray(0, 16);
-    var key = pbkdf2Sha256(pw, salt, iter);
-    var f = sha256(concat(te.encode('qr-transfer fid v1'), key));
-    return { aes: new AesGcm(key), salt: new Uint8Array(salt), iter: iter, fid: ((f[0] << 24) | (f[1] << 16) | (f[2] << 8) | f[3]) >>> 0 };
+    if (code && !/^[a-f0-9]{32}$/.test(code)) throw new Error('Код возобновления должен содержать 32 шестнадцатеричных символа');
+    var seed = code ? Uint8Array.from(code.match(/../g), function (pair) { return parseInt(pair, 16); }) : crypto.getRandomValues(new Uint8Array(16));
+    var descriptor = te.encode(JSON.stringify([name, chunk]));
+    var salt = sha256(concat(te.encode('qr-transfer salt v2'), seed, fileSha, descriptor)).subarray(0, 16);
+    var key = pbkdf2Sha256(pw, salt, KDF_ITER);
+    var f = sha256(concat(te.encode('qr-transfer fid v2'), key));
+    return { aes: new AesGcm(key), salt: salt, code: hex(seed), iter: KDF_ITER, fid: ((f[0] << 24) | (f[1] << 16) | (f[2] << 8) | f[3]) >>> 0 };
   }
   function buildEData(k, idx, total, chunk, plain) {
     var b = new Uint8Array(DATA_HDR + plain.length + TAG), nonce = new Uint8Array(12);
@@ -563,11 +569,11 @@ var QRCore = (function () {
     return padRandom(b, maxLen);
   }
 
-  function buildCalib(sid, seq, frames, slot, slots, len) {
+  function buildCalib(sid, seq, frames, slot, slots, len, end) {
     var b = new Uint8Array(Math.max(CALIB_MIN, len));
     var rnd = b.subarray(17, b.length - 4);
     for (var o = 0; o < rnd.length; o += 65536) crypto.getRandomValues(rnd.subarray(o, Math.min(rnd.length, o + 65536)));
-    b[0] = T_CALIB; u32(b, 1, sid); u32(b, 5, seq); u32(b, 9, frames); u16(b, 13, slot); u16(b, 15, slots);
+    b[0] = end ? T_CALIB_END : T_CALIB; u32(b, 1, sid); u32(b, 5, seq); u32(b, 9, frames); u16(b, 13, slot); u16(b, 15, slots);
     u32(b, b.length - 4, crc32(b, 0, b.length - 4));
     return b;
   }
@@ -669,6 +675,7 @@ $('btnTest').onclick = function () {
 };
 function setFile(blob, name) {
   stopJob(); st.file = { blob: blob, name: name, size: blob.size }; st.transfer = null; st.pendingContinue = false;
+  $('sessionCode').value = '';
   $('retryBox').classList.remove('attn'); checkGaps();
   say(''); hashFile(); refresh();
 }
@@ -684,7 +691,13 @@ function hashFile() {
       }
       st.hash.sha = h.digest(); st.hash.done = true; st.hash.ms = performance.now() - t0; refresh();
       if (st.pendingContinue) { st.pendingContinue = false; doContinue(); }
-    } catch (e) { if (st.hash.token === token) { st.hash.error = String(e); refresh(); } }
+    } catch (e) {
+      if (st.hash.token === token) {
+        st.hash.error = String(e);
+        if (st.pendingContinue) { st.pendingContinue = false; say('Не удалось прочитать файл: ' + e.message, 'err'); }
+        refresh();
+      }
+    }
   })();
 }
 
@@ -749,12 +762,15 @@ function clearCanvas(text) {
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
   if (text) { ctx.fillStyle = '#5d636b'; ctx.font = Math.round(16 * dpr) + 'px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(text, cv.width / 2, cv.height / 2); }
 }
-function drawFrame(fr, L) {
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
-  for (var k = 0; k < fr.codes.length && k < L.n; k++) {
+function drawFrame(fr, L, phase, phases) {
+  ctx.fillStyle = '#fff';
+  for (var k = phase; k < L.n; k += phases) {
     var c = k % L.cols, r = Math.floor(k / L.cols);
-    blit(fr.codes[k], fr.size, L.x0 + QZ * L.px + c * L.pitch, L.y0 + QZ * L.px + r * L.pitch, L.px);
+    var x = L.x0 + QZ * L.px + c * L.pitch, y = L.y0 + QZ * L.px + r * L.pitch;
+    if (k < fr.codes.length) blit(fr.codes[k], fr.size, x, y, L.px);
+    else ctx.fillRect(x, y, fr.size * L.px, fr.size * L.px);
   }
+  ctx.fillRect(0, cv.height - L.statusH, cv.width, L.statusH);
   ctx.fillStyle = '#777'; ctx.font = Math.round(12 * dpr) + 'px ui-monospace, Consolas, monospace';
   ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
   ctx.fillText(fr.label + (document.fullscreenElement ? '      пробел — пауза, Esc — выйти из полного экрана' : ''), Math.round(8 * dpr), cv.height - L.statusH / 2);
@@ -772,6 +788,7 @@ function newCalibJob() {
   if (cap < C.CALIB_MIN) throw new Error('версия ' + s.ver + '-' + ECL[s.ecl] + ' слишком мала (нужно ≥ ' + C.CALIB_MIN + ' байт)');
   if (!L.n) throw new Error('QR не помещается на экран: уменьшите «пикс. на модуль» или версию');
   var rnd = crypto.getRandomValues(new Uint32Array(2));
+  if (Math.max(s.calFrames, warmFrames(s)) * L.n > 2000000) throw new Error('Уменьшите число калибровочных кадров или кодов в кадре');
   // разгон — отдельная калибровочная серия со своим sid: приёмник начнёт считать заново, когда пойдёт основная
   return { kind: 'calib', ver: s.ver, ecl: s.ecl, cap: cap, slots: L.n, frames: s.calFrames,
     sid: rnd[0] >>> 0, warmSid: rnd[1] >>> 0, warm: warmFrames(s), warmNext: 0,
@@ -780,13 +797,18 @@ function newCalibJob() {
 function newDataJob(indices, title) {
   var tr = st.transfer, L = computeLayout(tr.ver);
   if (!L.n) throw new Error('QR не помещается на экран: уменьшите «пикс. на модуль»');
-  var every = Math.max(10 * L.n, 30), items = [-1, -1];   // -1 — кадр метаданных
-  for (var i = 0; i < indices.length; i++) { if (items.length % every === every - 1) items.push(-1); items.push(indices[i]); }
+  var every = Math.max(10 * L.n, 30), parts = indices ? indices.length : tr.total;
+  var items = 2 + parts + Math.floor((parts + 1) / (every - 1));
   // разгон: первые кадры показываются дважды — пока видеокодек демонстрации набирает качество, и потом в общем проходе
-  var warm = warmFrames(settings()) * L.n, pre = [];
-  for (var w = 0; w < warm; w++) pre.push(items[w % items.length]);
-  return { kind: 'data', title: title, tr: tr, ver: tr.ver, ecl: tr.ecl, items: Int32Array.from(pre.concat(items)), parts: indices.length,
-    warmItems: pre.length, pos: 0, posShown: 0, curStart: 0, partsShown: 0, queue: [], epoch: 0, shown: 0, building: false, exhausted: false };
+  var warm = warmFrames(settings()) * L.n;
+  return { kind: 'data', title: title, tr: tr, ver: tr.ver, ecl: tr.ecl, items: items, every: every, indices: indices, parts: parts,
+    warmItems: warm, pos: 0, posShown: 0, curStart: 0, partsShown: 0, queue: [], epoch: 0, shown: 0, building: false, exhausted: false };
+}
+function dataItem(job, position) {
+  var i = position < job.warmItems ? position % job.items : position - job.warmItems;
+  if (i < 2 || i % job.every === job.every - 1) return -1;
+  var part = i - 2 - Math.floor(i / job.every);
+  return job.indices ? job.indices[part] : part;
 }
 async function buildFrame(job) {
   var s = settings();
@@ -797,18 +819,29 @@ async function buildFrame(job) {
       var we = encodeAll(wp, job.ver, job.ecl, s.mask);
       return { codes: we.codes, size: we.size, parts: 0, label: 'разгон  кадр ' + (wf + 1) + '/' + job.warm + '  ×' + job.slots + '  v' + job.ver + '-' + ECL[job.ecl] };
     }
-    if (job.next >= job.frames) return null;
+    if (job.next >= job.frames + 3) return null;
     var f = job.next++, pl = [];
+    if (f >= job.frames) {
+      if (!job.endFrame) {
+        for (var slot = 0; slot < job.slots; slot++) pl.push(C.buildCalib(job.sid, job.frames, job.frames, slot, job.slots, job.cap, true));
+        var marker = encodeAll(pl, job.ver, job.ecl, s.mask);
+        job.endFrame = { codes: marker.codes, size: marker.size, parts: 0, label: 'конец калибровки' };
+      }
+      return job.endFrame;
+    }
     for (var k = 0; k < job.slots; k++) pl.push(C.buildCalib(job.sid, f, job.frames, k, job.slots, job.cap));
     var e = encodeAll(pl, job.ver, job.ecl, s.mask);
     return { codes: e.codes, size: e.size, parts: 0, label: 'калибровка  кадр ' + (f + 1) + '/' + job.frames + '  ×' + job.slots + '  v' + job.ver + '-' + ECL[job.ecl] };
   }
-  if (job.pos >= job.items.length) return null;
+  if (job.pos >= job.items + job.warmItems) return null;
   var tr = job.tr, L = computeLayout(tr.ver), epoch = job.epoch;
-  var start = job.pos, end = Math.min(job.items.length, start + Math.max(1, L.n)); job.pos = end;
+  var start = job.pos, end = Math.min(job.items + job.warmItems, start + Math.max(1, L.n)); job.pos = end;
   // читаем нужные части; если они идут подряд — одним куском
   var lo = Infinity, hi = -1, n = 0, i;
-  for (i = start; i < end; i++) if (job.items[i] >= 0) { n++; lo = Math.min(lo, job.items[i]); hi = Math.max(hi, job.items[i]); }
+  for (i = start; i < end; i++) {
+    var idx = dataItem(job, i);
+    if (idx >= 0) { n++; lo = Math.min(lo, idx); hi = Math.max(hi, idx); }
+  }
   var span = null, spanOff = 0;
   if (n && (hi - lo + 1) <= n * 4) {
     spanOff = lo * tr.chunk;
@@ -816,12 +849,13 @@ async function buildFrame(job) {
   }
   var payloads = [], parts = 0, first = -1, last = -1;
   for (i = start; i < end; i++) {
-    var it = job.items[i];
+    var it = dataItem(job, i);
     if (it < 0) { payloads.push(tr.meta); continue; }
     var o = it * tr.chunk, len = Math.min(tr.chunk, tr.file.size - o), buf;
     if (span) buf = span.subarray(o - spanOff, o - spanOff + len);
     else buf = new Uint8Array(await tr.file.blob.slice(o, o + len).arrayBuffer());
-    payloads.push(tr.key ? C.buildEData(tr.key, it, tr.total, tr.chunk, buf) : C.buildData(tr.fid, it, tr.total, tr.chunk, buf)); parts++;
+    payloads.push(tr.key ? C.buildEData(tr.key, it, tr.total, tr.chunk, buf) : C.buildData(tr.fid, it, tr.total, tr.chunk, buf));
+    if (i >= job.warmItems && i >= job.posShown) parts++;
     if (first < 0) first = it; last = it;
   }
   if (job.epoch !== epoch) return 'stale';
@@ -840,11 +874,15 @@ async function pump(job) {
       if (!fr) { job.exhausted = true; break; }
       job.queue.push(fr);
     }
-  } catch (e) { say('Ошибка: ' + e.message, 'err'); stopJob(); }
+  } catch (e) { if (st.job === job) { say('Ошибка: ' + e.message, 'err'); stopJob(); } }
   finally { job.building = false; }
 }
-function startJob(job) { st.job = job; st.paused = false; nextT = 0; st.stats = []; st.encMs = 0; st.encN = 0; pump(job); refresh(); }
-function stopJob() { st.job = null; st.countdown = null; st.paused = false; clearCanvas(''); refresh(); }
+function startJob(job) { st.job = job; st.paused = false; nextT = 0; st.stats = []; st.encMs = 0; st.encN = 0; clearCanvas(''); pump(job); refresh(); }
+function stopJob() {
+  st.job = st.countdown = st.startRequest = st.preparing = null;
+  st.paused = st.pendingContinue = false;
+  clearCanvas(''); refresh();
+}
 function layoutChanged() {
   var job = st.job;
   if (job && job.kind === 'calib') {
@@ -854,27 +892,42 @@ function layoutChanged() {
     }
   } else if (job && job.kind === 'data') {
     // текущий кадр мог пропасть с экрана при перерисовке — покажем его заново
-    job.epoch++; job.pos = job.curStart; job.queue = []; job.exhausted = false; nextT = 0; pump(job);
+    job.epoch++; job.pos = job.curStart; job.queue = []; job.paint = null; job.exhausted = false; nextT = 0; clearCanvas(''); pump(job);
   }
   refresh();
 }
 ['ver', 'ecl', 'px', 'maxCodes'].forEach(function (id) { $(id).addEventListener('change', layoutChanged); });
-['interval', 'mask', 'calFrames', 'warm'].forEach(function (id) { $(id).addEventListener('change', refresh); });
+['interval', 'mask', 'calFrames', 'warm', 'stagger'].forEach(function (id) { $(id).addEventListener('change', refresh); });
 
 // ---------------- цикл показа
 var nextT = 0;
 function tick(now) {
   var job = st.job;
   if (job && !st.paused && now >= nextT) {
-    if (job.queue.length) {
-      var fr = job.queue.shift(), s = settings();
-      drawFrame(fr, computeLayout(job.ver));
-      job.shown++;
-      if (job.kind === 'data') { if (fr.itemStart >= job.posShown && fr.itemStart >= job.warmItems) job.partsShown += fr.parts; job.curStart = fr.itemStart; job.posShown = Math.max(job.posShown, fr.itemEnd); }
-      st.stats.push({ t: now, codes: fr.codes.length, parts: fr.parts });
-      nextT = (nextT === 0 || now - nextT > s.interval) ? now + s.interval : nextT + s.interval;
+    if (!job.paint && job.queue.length) {
+      var fr = job.queue.shift(), L = computeLayout(job.ver), interval = settings().interval;
+      if (!L.n) { stopJob(); say('QR не помещается в текущую область показа.', 'err'); requestAnimationFrame(tick); return; }
+      var phases = $('stagger').checked ? Math.min(3, L.n, Math.max(1, Math.floor(interval / 17))) : 1;
+      job.paint = { frame: fr, layout: L, phases: phases, interval: interval, phase: 0 };
+      if (job.kind === 'data') job.curStart = fr.itemStart;
       pump(job);
-    } else if (job.exhausted && !job.building) {
+    }
+    if (job.paint) {
+      var paint = job.paint, step = paint.interval / paint.phases;
+      drawFrame(paint.frame, paint.layout, paint.phase++, paint.phases);
+      nextT = nextT ? Math.max(nextT + step, now + step * 0.75) : now + step;
+      job.lastPaint = now;
+      job.lastInterval = paint.interval;
+      if (paint.phase === paint.phases) {
+        job.paint = null;
+        job.shown++;
+        if (job.kind === 'data') {
+          if (paint.frame.itemEnd > job.posShown) job.partsShown += paint.frame.parts;
+          job.posShown = Math.max(job.posShown, paint.frame.itemEnd);
+        }
+        st.stats.push({ t: now, codes: paint.frame.codes.length, parts: paint.frame.parts });
+      }
+    } else if (job.exhausted && !job.building && (!job.lastInterval || now >= job.lastPaint + job.lastInterval)) {
       finishJob(job);
     }
   }
@@ -916,10 +969,13 @@ function countdown(fn) {
 }
 function withFullscreen(fn0) {
   // раскладка — по фактическому размеру холста на момент первого кадра
-  var fn = function () { countdown(function () { resize(); fn0(); }); };
+  var request = st.startRequest = {};
+  var fn = function () { if (st.startRequest === request) countdown(function () { st.startRequest = null; resize(); fn0(); }); };
+  refresh();
   if (!$('fsAuto').checked || document.fullscreenElement || !stage.requestFullscreen) { fn(); return; }
   stage.requestFullscreen().then(function () {
     st.fsByUs = true;
+    if (!st.startRequest) { leaveFullscreen(); return; }
     return new Promise(function (ok) {
       var done = false, t = setTimeout(go, 500);
       function go() { if (done) return; done = true; clearTimeout(t); resize(); ok(); }
@@ -947,38 +1003,39 @@ $('btnContinue').onclick = function () {
     doContinue();
   });
 };
-function doContinue() {
+async function doContinue() {
   try {
     var s = settings(), f = st.file, enc = $('encOn').checked, pw = enc ? $('pw').value : null, tr0 = st.transfer;
+    var code = enc ? $('sessionCode').value.trim().toLowerCase() : '';
     if (enc && !pw) { say('Введите пароль или снимите галочку «Шифровать».', 'err'); $('pw').focus(); return; }
     // при версии «авто» передача продолжается в той версии, что была выбрана при первом «Продолжить»
-    if (!(tr0 && tr0.file === f && (tr0.ver === s.ver || s.auto) && tr0.ecl === s.ecl && tr0.pw === pw)) {
+    if (!(tr0 && tr0.file === f && (tr0.ver === s.ver || s.auto) && tr0.ecl === s.ecl && tr0.pw === pw && (!enc || tr0.key.code === code))) {
       var cap = C.byteCapacity(s.ver, s.ecl), chunk = cap - C.DATA_HDR - (enc ? C.TAG : 0);
       if (cap < (enc ? C.EMETA_MIN : C.META_MIN) + 8 || chunk < 16) throw new Error('версия ' + s.ver + '-' + ECL[s.ecl] + ' слишком мала для передачи файла');
       var total = Math.max(1, Math.ceil(f.size / chunk)), sha = st.hash.sha, fid, meta, key = null;
+      if (total > 32000000 || f.size > 64 * 1073741824) throw new Error('Размер или число частей превышает предел приёмника. Выберите более ёмкие QR или разделите файл.');
       if (enc) {
-        var kc = st.keyCache;
-        if (!kc || kc.pw !== pw || kc.sha !== sha) {   // ключ считается ~0,5 с — сначала покажем сообщение
-          say('Готовлю ключ шифрования…');
-          setTimeout(function () {
-            try { st.keyCache = { pw: pw, sha: sha, k: C.makeKey(pw, sha, C.KDF_ITER) }; doContinue(); }
-            catch (e) { say(e.message, 'err'); }
-          }, 30);
-          return;
+        var request = st.preparing = {};
+        say('Готовлю ключ шифрования…'); refresh();
+        await new Promise(function (ok) { setTimeout(ok, 30); });
+        if (st.preparing !== request) return;
+        st.preparing = null;
+        if (st.file !== f || !$('encOn').checked || $('pw').value !== pw || $('sessionCode').value.trim().toLowerCase() !== code) {
+          say('Параметры изменились — нажмите «Продолжить» заново.'); leaveFullscreen(); refresh(); return;
         }
-        key = kc.k; fid = key.fid;
+        key = C.makeKey(pw, sha, f.name, chunk, code); fid = key.fid;
         meta = C.buildEMeta(key, total, chunk, f.size, sha, f.name, cap);
+        $('sessionCode').value = key.code;
       } else {
         fid = ((sha[0] << 24) | (sha[1] << 16) | (sha[2] << 8) | sha[3]) >>> 0;
         meta = C.buildMeta(fid, total, chunk, f.size, sha, f.name, cap);
       }
       st.transfer = { file: f, ver: s.ver, ecl: s.ecl, chunk: chunk, total: total, fid: fid, meta: meta, key: key, pw: pw };
     }
-    var all = new Int32Array(st.transfer.total); for (var i = 0; i < all.length; i++) all[i] = i;
-    startJob(newDataJob(all, 'передача'));
+    startJob(newDataJob(null, 'передача'));
     $('retryBox').classList.remove('attn'); checkGaps();
     say(st.transfer.key ? 'Идёт передача файла, зашифрованного паролем.' : 'Идёт передача файла (без шифрования).');
-  } catch (e) { say(e.message, 'err'); }
+  } catch (e) { say(e.message, 'err'); refresh(); }
 }
 $('btnRetry').onclick = function () {
   var tr = st.transfer;
@@ -1007,7 +1064,7 @@ $('gaps').addEventListener('input', checkGaps);
 // ---------------- шифрование
 function updateEnc() {
   var on = $('encOn').checked, pw = $('pw').value, info = $('encInfo');
-  $('pw').disabled = $('pwShow').disabled = !on;
+  $('pw').disabled = $('pwShow').disabled = $('sessionCode').disabled = !on;
   if (!on) { info.textContent = 'Без шифрования файл может прочитать любой, кто видит экран.'; info.className = 'hint'; }
   else if (!pw) { info.textContent = 'Введите пароль. Получателю его нужно сообщить отдельно: голосом или другим каналом, не через демонстрацию экрана.'; info.className = 'warn'; }
   else if (pw.length < 8) { info.textContent = 'Короткий пароль легко подобрать. Лучше 12 символов и больше.'; info.className = 'warn'; }
@@ -1039,7 +1096,7 @@ function refresh() {
   if (!f) $('fileInfo').textContent = 'файл не выбран';
   else {
     var hs = !h ? '' : h.error ? 'ошибка чтения' : h.done ? C.hex(h.sha).slice(0, 16) + '…' : Math.floor(h.progress * 100) + '%';
-    $('fileInfo').textContent = f.name + ' — ' + fmtBytes(f.size) + ';  SHA-256: ' + hs + (tr ? ';  передача: ' + tr.total + ' частей по ' + tr.chunk + ' Б, ключ ' + ('00000000' + tr.fid.toString(16)).slice(-8) + '_' + tr.chunk + (tr.key ? 'e;  зашифровано' : ';  без шифрования') : '');
+    $('fileInfo').textContent = f.name + ' — ' + fmtBytes(f.size) + ';  SHA-256: ' + hs + (tr ? ';  передача: ' + tr.total + ' частей по ' + tr.chunk + ' Б, ключ ' + ('00000000' + tr.fid.toString(16)).slice(-8) + '_' + tr.chunk + (tr.key ? 'e2;  зашифровано' : ';  без шифрования') : '');
   }
   // раскладка: до начала показа с галочкой «на весь экран» считаем для полного экрана
   var preview = !st.job && $('fsAuto').checked && !document.fullscreenElement, sw = preview ? screenPx() : [0, 0];
@@ -1066,7 +1123,7 @@ function refresh() {
     var head = job.kind === 'calib'
       ? (job.shown <= job.warm && job.warm
           ? 'Калибровка: разгон, кадр ' + job.shown + ' из ' + job.warm
-          : 'Калибровка: кадр ' + (job.shown - job.warm) + ' из ' + job.frames) + ', кодов в кадре ' + job.slots
+          : 'Калибровка: кадр ' + Math.min(job.frames, job.shown - job.warm) + ' из ' + job.frames) + ', кодов в кадре ' + job.slots
       : (job.title === 'повтор' ? 'Повтор' : 'Передача') + (job.curStart < job.warmItems && job.shown
           ? ': разгон — первые кадры показываются заранее, потом пойдёт весь проход'
           : ': показано частей ' + job.partsShown + ' из ' + job.parts);
@@ -1078,7 +1135,7 @@ function refresh() {
   $('status').textContent = lines.join('\n');
   $('btnContinue').disabled = !f;
   $('btnPause').disabled = !job; $('btnPause').textContent = st.paused ? 'Дальше' : 'Пауза';
-  $('btnStop').disabled = !job && !st.countdown;
+  $('btnStop').disabled = !job && !st.countdown && !st.startRequest && !st.preparing && !st.pendingContinue;
   $('btnRetry').disabled = !tr;
 }
 setInterval(refresh, 300);

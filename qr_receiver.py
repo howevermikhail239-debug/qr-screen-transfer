@@ -3,8 +3,8 @@
 """QR-приёмник для qr-sender.html.
 
 Читает выбранную область экрана, распознаёт QR-коды, собирает файл по частям
-и сверяет SHA-256. Части пишутся сразу на диск по своему смещению, поэтому
-расход памяти не зависит от размера файла. Состояние приёма сохраняется:
+и сверяет SHA-256. Части пишутся сразу на диск по своему смещению, в памяти
+хранится карта принятых частей. Состояние приёма сохраняется:
 приёмник можно перезапустить и продолжить.
 
 Установка:  pip install mss zxing-cpp numpy
@@ -19,6 +19,7 @@ import multiprocessing as mp
 import os
 import queue
 import re
+import shutil
 import struct
 import sys
 import threading
@@ -28,10 +29,18 @@ from collections import deque
 
 T_DATA, T_META, T_CALIB = 0xA1, 0xA2, 0xA3
 T_EMETA, T_EDATA = 0xA4, 0xA5          # зашифрованная передача (AES-256-GCM), см. qr-sender.html
+T_EMETA_V2, T_EDATA_V2, T_CALIB_END = 0xA6, 0xA7, 0xA8
 DATA_HDR = 19
 TAG = 16
 EMETA_MIN = 41 + 32 + 2 + TAG + 4
 META_NONCE = b'\xff' * 12
+KDF_ITER = 600_000
+MAX_PARTS = 32_000_000
+MAX_CHUNK = 2934  # ёмкость QR v40-L в байтовом режиме за вычетом заголовка
+MAX_FILE_SIZE = 64 << 30
+MAX_TRANSFERS = 32
+MAX_BITMAP_BYTES = 64 << 20
+MAX_CALIB_CODES = 2_000_000
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_OUT = os.path.join(APP_DIR, 'received')
 IDLE_SEC = 3.0      # столько секунд без кодов передачи — считаем, что показ закончился
@@ -86,42 +95,57 @@ def fmt_bytes(n):
 
 # ---------------------------------------------------------------- протокол
 
+def valid_layout(total, chunk, size=None):
+    if (not 1 <= total <= MAX_PARTS or not 1 <= chunk <= MAX_CHUNK
+            or (total - 1) * chunk >= MAX_FILE_SIZE):
+        return False
+    return size is None or (0 <= size <= MAX_FILE_SIZE and total == max(1, (size + chunk - 1) // chunk))
+
+
 def parse_frame(b):
     """Разбирает содержимое одного QR. Возвращает dict или None (чужой/битый код)."""
     if not b:
         return None
     t = b[0]
-    if t in (T_DATA, T_EDATA) and len(b) >= DATA_HDR:
-        enc = t == T_EDATA
+    if t in (T_DATA, T_EDATA, T_EDATA_V2) and len(b) >= DATA_HDR:
+        enc = {T_DATA: 0, T_EDATA: 1, T_EDATA_V2: 2}[t]
         fid, idx, total, chunk, crc = struct.unpack_from('>IIIHI', b, 1)
         payload = b[DATA_HDR:]
-        if zlib.crc32(payload) & 0xFFFFFFFF != crc or idx >= total or \
-                len(payload) > chunk + (TAG if enc else 0) or (enc and len(payload) <= TAG):
+        extra = TAG if enc else 0
+        if (not valid_layout(total, chunk) or idx >= total or not extra <= len(payload) <= chunk + extra
+                or (len(payload) == extra and total != 1) or (idx < total - 1 and len(payload) != chunk + extra)
+                or zlib.crc32(payload) & 0xFFFFFFFF != crc):
             return {'type': 'bad'}
         return {'type': 'data', 'enc': enc, 'fid': fid, 'idx': idx, 'total': total, 'chunk': chunk, 'payload': payload}
-    if t == T_EMETA and len(b) >= EMETA_MIN:
+    if t in (T_EMETA, T_EMETA_V2) and len(b) >= EMETA_MIN:
         fid, total, chunk, hi, lo = struct.unpack_from('>IIHII', b, 1)
         it, elen = struct.unpack_from('>IH', b, 35)
         end = 41 + elen
-        if elen < 34 + TAG or len(b) < end + 4 or \
+        size = (hi << 32) | lo
+        if not valid_layout(total, chunk, size) or it != KDF_ITER or elen < 34 + TAG or len(b) < end + 4 or \
                 zlib.crc32(b[:end]) & 0xFFFFFFFF != struct.unpack_from('>I', b, end)[0]:
             return {'type': 'bad'}
-        return {'type': 'meta', 'enc': True, 'fid': fid, 'total': total, 'chunk': chunk, 'size': (hi << 32) | lo,
+        return {'type': 'meta', 'enc': 2 if t == T_EMETA_V2 else 1, 'fid': fid, 'total': total, 'chunk': chunk, 'size': size,
                 'salt': b[19:35].hex(), 'iter': it, 'aad': b[:39].hex(), 'blob': b[41:end].hex()}
     if t == T_META and len(b) >= 57:
         fid, total, chunk, hi, lo = struct.unpack_from('>IIHII', b, 1)
         sha = b[19:51]
         (nlen,) = struct.unpack_from('>H', b, 51)
         end = 53 + nlen
-        if len(b) < end + 4 or zlib.crc32(b[:end]) & 0xFFFFFFFF != struct.unpack_from('>I', b, end)[0]:
+        size = (hi << 32) | lo
+        if not valid_layout(total, chunk, size) or len(b) < end + 4 or zlib.crc32(b[:end]) & 0xFFFFFFFF != struct.unpack_from('>I', b, end)[0]:
             return {'type': 'bad'}
-        return {'type': 'meta', 'enc': False, 'fid': fid, 'total': total, 'chunk': chunk, 'size': (hi << 32) | lo,
+        return {'type': 'meta', 'enc': False, 'fid': fid, 'total': total, 'chunk': chunk, 'size': size,
                 'sha': sha.hex(), 'name': b[53:end].decode('utf-8', 'replace')}
-    if t == T_CALIB and len(b) >= 21:
+    if t in (T_CALIB, T_CALIB_END) and len(b) >= 21:
         if zlib.crc32(b[:-4]) & 0xFFFFFFFF != struct.unpack_from('>I', b, len(b) - 4)[0]:
             return {'type': 'bad'}
         sid, seq, frames, slot, slots = struct.unpack_from('>IIIHH', b, 1)
-        return {'type': 'calib', 'sid': sid, 'seq': seq, 'frames': frames, 'slot': slot, 'slots': slots, 'len': len(b)}
+        end = t == T_CALIB_END
+        if (not 1 <= frames <= 1_000_000 or not 1 <= slots <= 65535 or frames * slots > MAX_CALIB_CODES
+                or slot >= slots or (seq != frames if end else seq >= frames)):
+            return {'type': 'bad'}
+        return {'type': 'calib', 'sid': sid, 'seq': seq, 'frames': frames, 'slot': slot, 'slots': slots, 'len': len(b), 'end': end}
     return None
 
 
@@ -145,23 +169,38 @@ def ranges_to_str(r):
 
 
 def transfer_key(fid, chunk, enc):
-    return f'{fid:08x}_{chunk}' + ('e' if enc else '')
+    return f'{fid:08x}_{chunk}' + ('e2' if enc == 2 else 'e' if enc else '')
 
 
 def safe_name(name):
     name = os.path.basename(name.replace('\\', '/')) or 'file.bin'
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .') or 'file.bin'
+    if re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', name.split('.', 1)[0], re.I):
+        name = '_' + name
+    if len(name.encode('utf-8')) > 230:
+        base, ext = os.path.splitext(name)
+        ext = ext.encode('utf-8')[:32].decode('utf-8', 'ignore')
+        name = base.encode('utf-8')[:230 - len(ext.encode('utf-8'))].decode('utf-8', 'ignore') + ext
     return name
 
 
-def unique_path(folder, name):
-    p = os.path.join(folder, name)
+def publish_file(src, folder, name):
+    """Переносит готовый файл, атомарно исключая перезапись имени."""
     base, ext = os.path.splitext(name)
-    k = 1
-    while os.path.exists(p):
-        p = os.path.join(folder, f'{base} ({k}){ext}')
-        k += 1
-    return p
+    k = 0
+    while True:
+        dest = os.path.join(folder, f'{base} ({k}){ext}' if k else name)
+        try:
+            if os.name == 'nt':
+                os.rename(src, dest)  # на Windows существующее имя вызывает FileExistsError
+            else:
+                os.link(src, dest)
+        except FileExistsError:
+            k += 1
+            continue
+        if os.name != 'nt':
+            os.unlink(src)
+        return dest
 
 
 class Transfer:
@@ -174,6 +213,7 @@ class Transfer:
         self.outdir = outdir
         self.part_path = os.path.join(outdir, self.key + '.part')
         self.state_path = os.path.join(outdir, self.key + '.state.json')
+        self.dec_path = os.path.join(outdir, self.key + '.dec')
         self.meta = None                # {'size', 'sha', 'name'}; у зашифрованной sha и name — после пароля
         self.emeta = None               # зашифрованная часть метаданных: salt, iter, aad, blob (hex)
         self.aes = None                 # ключ, если пароль подошёл
@@ -185,6 +225,8 @@ class Transfer:
         self.done_at = None
         self.status = 'приём'
         self.verifying = False
+        self.needs_reset = False
+        self.check_failed = False
         self.dups = 0
         self.bad = 0
         self.recent = deque()           # (время, байт) новых частей — для скорости
@@ -194,6 +236,8 @@ class Transfer:
         self.dirty = False
         self.lock = threading.Lock()
         self._load()
+        if self.enc:
+            self.cleanup_dec()
         self.count = self.have.count(1)
         self.f = None
         if not self.done:
@@ -207,37 +251,43 @@ class Transfer:
                 s = json.load(fh)
             if s.get('total') != self.total or s.get('chunk') != self.chunk:
                 return
-            have = zlib.decompress(base64.b64decode(s['have']))
-            if len(have) == self.total and (s.get('done') or os.path.exists(self.part_path)):
+            if s.get('done') and not os.path.isfile(s.get('final_path') or ''):
+                return
+            decoder = zlib.decompressobj()
+            have = decoder.decompress(base64.b64decode(s['have']), self.total + 1)
+            if len(have) == self.total and decoder.eof and (s.get('done') or os.path.exists(self.part_path)):
                 self.have = bytearray(have)
             self.meta = s.get('meta')
             self.emeta = s.get('emeta')
             if self.enc and self.meta:      # открытые поля зашифрованной передачи на диск не пишем
                 self.meta = {'size': self.meta['size'], 'sha': None, 'name': None}
             self.done = bool(s.get('done'))
+            self.needs_reset = bool(s.get('needs_reset'))
             self.final_path = s.get('final_path')
             if self.done:
                 self.status = 'Готово (принят ранее)'
+            elif self.needs_reset:
+                self.status = 'ОШИБКА: SHA-256 не совпал — сбросьте приём этой передачи'
         except Exception:
             pass
 
     def save(self, force=False):
-        if not (self.dirty or force):
-            return
-        meta = self.meta
-        if self.enc and meta:
-            meta = {'size': meta['size'], 'sha': None, 'name': None}
-        s = {'fid': self.fid, 'total': self.total, 'chunk': self.chunk, 'enc': self.enc, 'meta': meta,
-             'emeta': self.emeta, 'have': base64.b64encode(zlib.compress(bytes(self.have))).decode('ascii'),
-             'done': self.done, 'final_path': self.final_path}
         with self.lock:
+            if not force and (not self.dirty or self.verifying):
+                return
+            meta = self.meta
+            if self.enc and meta:
+                meta = {'size': meta['size'], 'sha': None, 'name': None}
+            s = {'fid': self.fid, 'total': self.total, 'chunk': self.chunk, 'enc': self.enc, 'meta': meta,
+                 'emeta': self.emeta, 'have': base64.b64encode(zlib.compress(bytes(self.have))).decode('ascii'),
+                 'done': self.done, 'final_path': self.final_path, 'needs_reset': self.needs_reset}
             if self.f:
                 self.f.flush()
-        tmp = self.state_path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            json.dump(s, fh)
-        os.replace(tmp, self.state_path)
-        self.dirty = False
+            tmp = self.state_path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as fh:
+                json.dump(s, fh)
+            os.replace(tmp, self.state_path)
+            self.dirty = False
 
     def set_meta(self, m):
         if self.enc:
@@ -259,6 +309,9 @@ class Transfer:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
         self.pw_tried = password
         e = self.emeta
+        if e['iter'] != KDF_ITER:
+            self.status = 'ОШИБКА: неподдерживаемые параметры шифрования'
+            return False
         pw = password.encode('utf-8')
         key = hashlib.pbkdf2_hmac('sha256', pw, bytes.fromhex(e['salt']), e['iter'], 32)
         aes = AESGCM(key)
@@ -269,10 +322,13 @@ class Transfer:
             if self.status in ('приём', 'нужен пароль') or self.status.startswith('все части'):
                 self.status = 'неверный пароль'
             return False
-        if hashlib.sha256(b'qr-transfer fid v1' + key).digest()[:4] != struct.pack('>I', self.fid):
+        domain = b'qr-transfer fid v2' if self.enc == 2 else b'qr-transfer fid v1'
+        if hashlib.sha256(domain + key).digest()[:4] != struct.pack('>I', self.fid):
             self.pw_bad = True
             return False
         (nlen,) = struct.unpack_from('>H', secret, 32)
+        if len(secret) != 34 + nlen:
+            return False
         self.meta['sha'] = secret[:32].hex()
         self.meta['name'] = secret[34:34 + nlen].decode('utf-8', 'replace')
         self.aes = aes
@@ -282,7 +338,7 @@ class Transfer:
         return True
 
     def add(self, idx, payload, t):
-        if self.have[idx] or self.done:
+        if self.have[idx] or self.done or self.verifying or self.needs_reset:
             self.dups += 1
             return 'dup'
         last = idx == self.total - 1
@@ -292,11 +348,13 @@ class Transfer:
             self.bad += 1
             return 'bad'
         with self.lock:
+            if self.f is None:
+                self.f = open(self.part_path, 'r+b')
             self.f.seek(idx * self.slot)
             self.f.write(payload)
-        self.have[idx] = 1
-        self.count += 1
-        self.dirty = True
+            self.have[idx] = 1
+            self.count += 1
+            self.dirty = True
         n = len(payload) - extra
         self.new_bytes += n
         self.recent.append((t, n))
@@ -315,8 +373,35 @@ class Transfer:
     def missing_str(self):
         return ranges_to_str(missing_ranges(self.have))
 
+    def cleanup_dec(self):
+        try:
+            os.unlink(self.dec_path)
+        except FileNotFoundError:
+            pass
+
+    def reset(self):
+        if not self.needs_reset or self.verifying:
+            return
+        with self.lock:
+            if self.f is None:
+                self.f = open(self.part_path, 'r+b')
+            self.have = bytearray(self.total)
+            self.count = self.dups = self.bad = self.new_bytes = 0
+            self.recent.clear()
+            self.first_new = self.last_new = None
+            self.meta = self.emeta = self.aes = self.pw_tried = None
+            self.pw_bad = self.needs_reset = self.check_failed = False
+            self.status = 'Приём сброшен — запустите полный показ файла'
+            self.dirty = True
+        self.save(force=True)
+
+    def retry_check(self):
+        if self.check_failed and not self.verifying:
+            self.check_failed = False
+            self.maybe_finish()
+
     def maybe_finish(self):
-        if self.done or self.verifying or self.count < self.total:
+        if self.done or self.verifying or self.needs_reset or self.check_failed or self.count < self.total:
             return
         if not self.meta:
             self.status = 'все части есть, жду метаданные (SHA-256)'
@@ -331,65 +416,60 @@ class Transfer:
     def _verify_enc(self):
         """Расшифровать части в отдельный файл, проверить теги и SHA-256 открытого файла."""
         from cryptography.exceptions import InvalidTag
-        tmp = os.path.join(self.outdir, self.key + '.dec')
         try:
-            with self.lock:
-                self.f.flush()
-                self.f.close()
-                self.f = None
-            size, h, broken = self.meta['size'], hashlib.sha256(), []
-            with open(self.part_path, 'rb') as src, open(tmp, 'wb') as dst:
+            size, h, broken = self.meta['size'], hashlib.sha256(), 0
+            self.cleanup_dec()
+            if shutil.disk_usage(self.outdir).free < size:
+                raise OSError('недостаточно места для расшифрованного файла')
+            self.close_part()
+            data_type = T_EDATA_V2 if self.enc == 2 else T_EDATA
+            with open(self.part_path, 'rb') as src, open(self.dec_path, 'xb') as dst:
                 for idx in range(self.total):
                     plen = self.chunk if idx < self.total - 1 else size - idx * self.chunk
                     src.seek(idx * self.slot)
                     ct = src.read(plen + TAG)
-                    aad = struct.pack('>BIIIH', T_EDATA, self.fid, idx, self.total, self.chunk)
+                    aad = struct.pack('>BIIIH', data_type, self.fid, idx, self.total, self.chunk)
                     try:
                         pt = self.aes.decrypt(b'\0' * 8 + struct.pack('>I', idx), ct, aad)
                     except InvalidTag:
-                        broken.append(idx)
+                        self.have[idx] = 0
+                        self.count -= 1
+                        broken += 1
                         continue
                     if not broken:
                         h.update(pt)
                         dst.write(pt)
             if broken:   # части испорчены, хотя CRC сошёлся: принять их заново
-                for idx in broken:
-                    self.have[idx] = 0
-                self.count -= len(broken)
-                os.remove(tmp)
-                self.status = f'ОШИБКА: {len(broken)} частей не прошли проверку подлинности — повторите их'
+                self.status = f'ОШИБКА: {broken} частей не прошли проверку подлинности — повторите их'
                 self.f = open(self.part_path, 'r+b')
                 return
             got = h.hexdigest()
             if got == self.meta['sha']:
-                dest = unique_path(self.outdir, safe_name(self.meta['name']))
-                os.replace(tmp, dest)
-                os.remove(self.part_path)
-                self.final_path = dest
+                self.final_path = publish_file(self.dec_path, self.outdir, safe_name(self.meta['name']))
                 self.done_at = time.time()
                 self.done = True
                 self.status = 'Готово: расшифровано, SHA-256 совпал'
+                try:
+                    os.unlink(self.part_path)
+                except OSError as e:
+                    self.status += f' (не удалось удалить .part: {e})'
             else:
-                os.remove(tmp)
-                self.status = f'ОШИБКА: SHA-256 не совпал ({got[:16]}… ≠ {self.meta["sha"][:16]}…)'
+                self.checksum_failed()
                 self.f = open(self.part_path, 'r+b')
         except Exception as e:
             self.status = f'ОШИБКА расшифровки: {e}'
-            if self.f is None and os.path.exists(self.part_path):
-                self.f = open(self.part_path, 'r+b')
+            self.check_failed = self.count == self.total
         finally:
-            self.dirty = True
-            self.verifying = False
-            self.save(force=True)
+            try:
+                self.cleanup_dec()
+            except OSError as e:
+                self.status += f' (не удалось удалить .dec: {e})'
+            self.finish_check()
 
     def _verify(self):
         try:
             size = self.meta['size']
-            with self.lock:
-                self.f.flush()
-                self.f.truncate(size)
-                self.f.close()
-                self.f = None
+            self.close_part(size)
             h = hashlib.sha256()
             with open(self.part_path, 'rb') as fh:
                 while True:
@@ -399,21 +479,39 @@ class Transfer:
                     h.update(blk)
             got = h.hexdigest()
             if got == self.meta['sha']:
-                dest = unique_path(self.outdir, safe_name(self.meta['name']))
-                os.replace(self.part_path, dest)
-                self.final_path = dest
+                self.final_path = publish_file(self.part_path, self.outdir, safe_name(self.meta['name']))
                 self.done_at = time.time()
                 self.done = True
                 self.status = 'Готово: SHA-256 совпал'
             else:
-                self.status = f'ОШИБКА: SHA-256 не совпал ({got[:16]}… ≠ {self.meta["sha"][:16]}…)'
+                self.checksum_failed()
                 self.f = open(self.part_path, 'r+b')
         except Exception as e:
             self.status = f'ОШИБКА проверки: {e}'
+            self.check_failed = True
         finally:
+            self.finish_check()
+
+    def close_part(self, size=None):
+        with self.lock:
+            if self.f is not None:
+                if size is not None:
+                    self.f.truncate(size)
+                self.f.close()
+                self.f = None
+
+    def checksum_failed(self):
+        self.needs_reset = True
+        self.status = 'ОШИБКА: SHA-256 не совпал — сбросьте приём этой передачи'
+
+    def finish_check(self):
+        try:
             self.dirty = True
-            self.verifying = False
             self.save(force=True)
+        except OSError as e:
+            self.status += f' (не удалось сохранить состояние: {e})'
+        finally:
+            self.verifying = False
 
 
 class Calib:
@@ -422,9 +520,16 @@ class Calib:
         self.seen = set()
         self.max_seq = -1
         self.first = self.last = None
+        self.last_activity = None
         self.code_len = 0
+        self.finished = False
 
     def add(self, f, t):
+        self.last_activity = t if self.last_activity is None else max(self.last_activity, t)
+        if f.get('end'):
+            self.finished = True
+            self.code_len = f['len']
+            return
         k = (f['seq'], f['slot'])
         if k in self.seen:
             return
@@ -436,7 +541,8 @@ class Calib:
         self.last = t
 
     def summary(self):
-        exp_now = (self.max_seq + 1) * self.slots
+        shown = self.frames if self.finished else self.max_seq + 1
+        exp_now = shown * self.slots
         total = self.frames * self.slots
         got = len(self.seen)
         miss = exp_now - got
@@ -444,13 +550,13 @@ class Calib:
         if self.last and self.first and self.last > self.first and self.max_seq > 0:
             # время от первого до последнего прочитанного кадра ≈ max_seq интервалов
             per_frame = (self.last - self.first) / max(1, self.max_seq)
-            rate = got * (self.code_len - DATA_HDR) / (per_frame * (self.max_seq + 1))
-        finished = self.max_seq + 1 >= self.frames
+            rate = got * (self.code_len - DATA_HDR) / (per_frame * shown)
+        finished = self.finished or self.max_seq + 1 >= self.frames
         return got, miss, exp_now, total, rate, finished
 
     def per_slot(self):
         """Доля прочитанных кодов по позициям в кадре (слот 0 — левый верхний, дальше по строкам)."""
-        shown = self.max_seq + 1
+        shown = self.frames if self.finished else self.max_seq + 1
         if shown <= 0:
             return []
         cnt = [0] * self.slots
@@ -469,6 +575,7 @@ class Receiver:
         self.transfers = {}
         self.current = None
         self.calib = None
+        self.previous_calib = deque(maxlen=16)
         self.codes = 0
         self.bad = 0
         self.foreign = 0
@@ -483,15 +590,22 @@ class Receiver:
         """Сохранить состояние и закрыть файлы .part (перед сменой папки)."""
         for tr in self.transfers.values():
             tr.save(force=True)
-            with tr.lock:
-                if tr.f:
-                    tr.f.close()
-                    tr.f = None
+            tr.close_part()
 
     def transfer(self, fid, total, chunk, enc=False):
         key = transfer_key(fid, chunk, enc)
         tr = self.transfers.get(key)
-        if tr is None or tr.total != total:
+        if tr is not None and tr.total != total:
+            return None
+        if tr is not None and tr.done and not os.path.isfile(tr.final_path or ''):
+            tr = None
+        if tr is None:
+            existing = [t for k, t in self.transfers.items() if k != key]
+            if len(existing) >= MAX_TRANSFERS or sum(t.total for t in existing) + total > MAX_BITMAP_BYTES:
+                self.transfers = {k: t for k, t in self.transfers.items() if not t.done or t.dirty}
+                existing = [t for k, t in self.transfers.items() if k != key]
+                if len(existing) >= MAX_TRANSFERS or sum(t.total for t in existing) + total > MAX_BITMAP_BYTES:
+                    return None
             tr = Transfer(self.outdir, fid, total, chunk, enc)
             self.transfers[key] = tr
             tr.unlock(self.password)
@@ -517,10 +631,20 @@ class Receiver:
             return
         if f['type'] == 'calib':
             if self.calib is None or self.calib.sid != f['sid']:
+                if f['sid'] in self.previous_calib or (self.calib and t < self.calib.last_activity):
+                    return
+                if self.calib:
+                    self.previous_calib.append(self.calib.sid)
                 self.calib = Calib(f['sid'], f['frames'], f['slots'])
+            elif self.calib.frames != f['frames'] or self.calib.slots != f['slots']:
+                self.bad += 1
+                return
             self.calib.add(f, t)
             return
         tr = self.transfer(f['fid'], f['total'], f['chunk'], f['enc'])
+        if tr is None:
+            self.bad += 1
+            return
         self.last_data = t
         if f['type'] == 'meta':
             tr.set_meta(f)
@@ -688,6 +812,8 @@ def run_gui(args):
                        bg='#1b5fd1', fg='white', activebackground='#174fae', activeforeground='white',
                        relief='flat', cursor='hand2', command=lambda: copy_gaps())
     b_copy.grid(row=1, column=1, sticky='e', padx=(8, 0), pady=4)
+    b_recover = ttk.Button(fg, text='Восстановить приём', state='disabled', command=lambda: recover())
+    b_recover.grid(row=3, column=1, sticky='e', padx=(8, 0), pady=4)
     v_ghint = tk.StringVar()
     l_ghint = tk.Label(fg, textvariable=v_ghint, font=('Segoe UI', 10), anchor='w', justify='left', fg='#1d1f23')
     l_ghint.grid(row=2, column=0, columnspan=2, sticky='we')
@@ -854,6 +980,20 @@ def run_gui(args):
         state['copied'] = (tr.key, tr.count)
         v_msg.set(f'Скопировано в буфер обмена: номера {tr.total - tr.count} частей ({len(s)} символов).')
 
+    def recover():
+        from tkinter import messagebox
+        tr = rx.current
+        if tr is None or tr.verifying:
+            return
+        try:
+            if tr.needs_reset and messagebox.askyesno('Сброс приёма', 'Запустить приём этого файла заново?', parent=root):
+                tr.reset()
+                state['copied'] = None
+            elif tr.check_failed:
+                tr.retry_check()
+        except OSError as e:
+            v_msg.set(f'Ошибка восстановления: {e}')
+
     def poll():
         now = time.time()
         t_end = now + 0.08
@@ -870,10 +1010,19 @@ def run_gui(args):
                     rx.handle(p, t0)
         except queue.Empty:
             pass
+        except OSError as e:
+            running.clear()
+            b_pause.config(text='Продолжить')
+            v_msg.set(f'Ошибка записи. Проверьте папку и свободное место: {e}')
         while caps and now - caps[0][0] > 3:
             caps.popleft()
         if now - state['last_save'] > 2:
-            rx.save_all()
+            try:
+                rx.save_all()
+            except OSError as e:
+                running.clear()
+                b_pause.config(text='Продолжить')
+                v_msg.set(f'Ошибка сохранения состояния: {e}')
             state['last_save'] = now
         update_view(now)
         root.after(100, poll)
@@ -906,8 +1055,9 @@ def run_gui(args):
         if c:
             got, miss, exp_now, total, rate, fin = c.summary()
             pct = 100 * miss / exp_now if exp_now else 0
-            v_cal.set(f'серия {c.sid:08x}: кадров {c.max_seq + 1}/{c.frames} × {c.slots}   прочитано {got} из {exp_now}   '
-                      f'пропущено {miss} ({pct:.1f}%)   оценка {rate / 1024:.1f} КБ/с' + ('   [серия завершена]' if fin else ''))
+            tail = '   [серия завершена]' if fin else '   [конец серии пока не подтверждён]' if now - c.last_activity > IDLE_SEC else ''
+            v_cal.set(f'серия {c.sid:08x}: кадров {exp_now // c.slots}/{c.frames} × {c.slots}   прочитано {got} из {exp_now}   '
+                      f'пропущено {miss} ({pct:.1f}%)   оценка {rate / 1024:.1f} КБ/с' + tail)
             ps = c.per_slot()
             if ps and c.slots > 1:
                 if c.slots <= 12:
@@ -938,6 +1088,8 @@ def run_gui(args):
             v_cal.set('нет данных')
             v_slots.set('')
         tr = rx.current
+        b_recover.config(state='normal' if tr and (tr.needs_reset or tr.check_failed) and not tr.verifying else 'disabled',
+                         text='Сбросить приём' if tr and tr.needs_reset else 'Повторить проверку')
         if tr:
             m = tr.meta
             if not m:
@@ -1005,8 +1157,15 @@ def run_gui(args):
             w.config(bg=bg)
 
     def on_close():
+        if rx.busy():
+            v_msg.set('Идёт проверка файла. Закройте окно после её завершения.')
+            return
+        try:
+            rx.close()
+        except OSError as e:
+            v_msg.set(f'Не удалось сохранить состояние: {e}')
+            return
         stop.set()
-        rx.save_all(force=True)
         root.destroy()
 
     set_region(*region[:])
